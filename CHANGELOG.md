@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- Added a scene-instance preview and safe cleanup for exact Scale In Lightmap duplicates. The tool compares the nearest inherited renderer value, preserves meaningful differences and LOD cascades, and reports Shared UV followers without editing them differently. Scale overrides are excluded from generic conflict reversion and cleanup.
+
 ## [0.2.6] - 2026-04-16
 
 ### Changed

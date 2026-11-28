@@ -68,5 +68,47 @@ namespace SashaRX.PrefabDoctor
         {
             return Selection.activeGameObject != null;
         }
+
+        [MenuItem("GameObject/Prefab Doctor/Preview Exact Lightmap Scale Cleanup", false, 52)]
+        private static void PreviewLightmapCleanup()
+        {
+            var go = Selection.activeGameObject;
+            if (go == null) return;
+            var root = PrefabUtility.GetOutermostPrefabInstanceRoot(go);
+            if (root == null) return;
+            var report = LightmapScaleOverrides.Scan(root);
+            string summary = $"{root.name}\nExact matches: {report.Redundant:N0}\n" +
+                $"Different (preserved): {report.Different:N0}\nUnresolved (preserved): {report.Unresolved:N0}\n" +
+                $"Shared UV: LOD0 {report.SharedLod0:N0}, lower LODs {report.SharedFollowers:N0} " +
+                $"({report.RedundantSharedFollowers:N0} exact matches)\n\n" +
+                "Only equal overrides on this scene instance will be removed. Prefabs and bake data will not be edited.\n";
+            Debug.Log("[Prefab Doctor] " + summary + string.Join("\n", report.Examples), root);
+            if (report.Redundant == 0)
+            {
+                EditorUtility.DisplayDialog("Prefab Doctor", summary, "Close");
+                return;
+            }
+            if (!EditorUtility.DisplayDialog("Prefab Doctor", summary, "Remove Exact Matches", "Cancel")) return;
+            try
+            {
+                int removed = LightmapScaleOverrides.Clean(root, report);
+                Debug.Log($"[Prefab Doctor] Removed {removed:N0} exact lightmap scale duplicates.", root);
+            }
+            catch (System.InvalidOperationException e)
+            {
+                Debug.LogWarning("[Prefab Doctor] " + e.Message, root);
+                EditorUtility.DisplayDialog("Prefab Doctor", e.Message, "Close");
+            }
+        }
+
+        [MenuItem("GameObject/Prefab Doctor/Preview Exact Lightmap Scale Cleanup", true)]
+        private static bool PreviewLightmapCleanupValidate()
+        {
+            var go = Selection.activeGameObject;
+            return go != null && !EditorUtility.IsPersistent(go) && !EditorApplication.isPlayingOrWillChangePlaymode &&
+                UnityEditor.SceneManagement.PrefabStageUtility.GetPrefabStage(go) == null &&
+                PrefabUtility.GetOutermostPrefabInstanceRoot(go) != null;
+        }
+
     }
 }
