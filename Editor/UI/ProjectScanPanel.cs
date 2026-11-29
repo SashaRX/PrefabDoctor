@@ -430,9 +430,10 @@ namespace SashaRX.PrefabDoctor
         {
             string scope = _folderScope ?? "Assets";
 
-            // Count prefabs up front — cheap GUID search.
-            string[] guids = AssetDatabase.FindAssets("t:Prefab", new[] { scope });
-            int total = guids.Length;
+            var paths = AssetDatabase.FindAssets("t:Prefab", new[] { scope })
+                .Select(AssetDatabase.GUIDToAssetPath)
+                .ToArray();
+            int total = paths.Length;
             if (total == 0)
             {
                 EditorUtility.DisplayDialog("Prefab Doctor",
@@ -459,49 +460,40 @@ namespace SashaRX.PrefabDoctor
 
             if (!confirmed) return;
 
-            int phaseAWrites = 0;
-            int phaseBStripped = 0;
+            bool Progress(string title, int i, int n, string path) =>
+                EditorUtility.DisplayCancelableProgressBar(title,
+                    $"{i + 1} / {n}  {Path.GetFileName(path)}", (float)i / n);
 
+            ProjectScanActions.LodPhaseResult cascade, strip;
             try
             {
-                phaseAWrites = ProjectScanActions.NormaliseLodLightmapScaleInScope(
-                    _folderScope,
-                    (i, n, path) =>
-                        EditorUtility.DisplayCancelableProgressBar(
-                            "Prefab Doctor — LOD Cascade (1/2)",
-                            $"{i + 1} / {n}  {System.IO.Path.GetFileName(path)}",
-                            n > 0 ? (float)i / n : 0f));
+                (cascade, strip) = ProjectScanActions.FixLodLightmapScale(paths,
+                    (i, n, path) => Progress("Prefab Doctor — LOD Cascade (1/2)", i, n, path),
+                    (i, n, path) => Progress("Prefab Doctor — Strip Intermediate (2/2)", i, n, path));
             }
             finally
             {
                 EditorUtility.ClearProgressBar();
             }
 
-            try
-            {
-                phaseBStripped = ProjectScanActions.StripLodLightmapScaleOverridesInScope(
-                    _folderScope,
-                    (i, n, path) =>
-                        EditorUtility.DisplayCancelableProgressBar(
-                            "Prefab Doctor — Strip Intermediate (2/2)",
-                            $"{i + 1} / {n}  {System.IO.Path.GetFileName(path)}",
-                            n > 0 ? (float)i / n : 0f));
-            }
-            finally
-            {
-                EditorUtility.ClearProgressBar();
-            }
+            string summary = $"Phase A: {cascade.Status}. Normalised {cascade.Changes} renderers "
+                + $"in {cascade.SavedPrefabs} saved prefabs.\n"
+                + (strip == null ? "Phase B: skipped."
+                    : $"Phase B: {strip.Status}. Stripped {strip.Changes} scale overrides "
+                        + $"in {strip.SavedPrefabs} saved prefabs.");
+            var lastPhase = strip ?? cascade;
+            if (lastPhase.Status == ProjectScanActions.LodPhaseStatus.Failed)
+                summary += $"\n\n{lastPhase.Error}";
+            if (lastPhase.Status != ProjectScanActions.LodPhaseStatus.Completed
+                && (cascade.SavedPrefabs > 0 || (strip?.SavedPrefabs ?? 0) > 0))
+                summary += "\n\nChanges to already saved prefabs remain on disk.";
 
-            EditorUtility.DisplayDialog(
-                "Prefab Doctor",
-                $"Phase A: normalised {phaseAWrites} renderer properties\n"
-                + "(m_ScaleInLightmap cascade + LOD0→LODn settings sync).\n\n"
-                + $"Phase B: stripped {phaseBStripped} m_ScaleInLightmap "
-                + $"modifications from intermediate prefabs.\n\n"
-                + $"Scope: '{scope}'.\n\n"
-                + "Re-run Scan Project (or hierarchy analysis on your scene) "
-                + "to see the updated state.",
-                "OK");
+            string log = $"[Prefab Doctor] LOD batch ({scope}): {summary}";
+            if (lastPhase.Status == ProjectScanActions.LodPhaseStatus.Failed)
+                UnityEngine.Debug.LogError(log);
+            else
+                UnityEngine.Debug.Log(log);
+            EditorUtility.DisplayDialog("Prefab Doctor", $"{summary}\n\nScope: '{scope}'.", "OK");
 
             if (_report != null && _report.IsComplete)
                 RunScan();

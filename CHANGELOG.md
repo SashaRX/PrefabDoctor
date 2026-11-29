@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- Fixed the LOD batch tool continuing to strip lightmap overrides after cancellation or failure. Interrupted runs now report already saved changes.
 - Added a scene-instance preview and safe cleanup for exact Scale In Lightmap duplicates. The tool compares the nearest inherited renderer value, preserves meaningful differences and LOD cascades, and reports Shared UV followers without editing them differently. Scale overrides are excluded from generic conflict reversion and cleanup.
 
 ## [0.2.6] - 2026-04-16

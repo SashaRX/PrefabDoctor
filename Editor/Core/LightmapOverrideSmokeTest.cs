@@ -1,6 +1,8 @@
 
 using System;
+using System.IO;
 using System.Linq;
+using LodStatus = SashaRX.PrefabDoctor.ProjectScanActions.LodPhaseStatus;
 using UnityEditor;
 using UnityEditor.SceneManagement;
 using UnityEngine;
@@ -39,6 +41,129 @@ namespace SashaRX.PrefabDoctor
             PrefabUtility.SetPropertyModifications(root, mods.Append(new PropertyModification {
                 target = source, propertyPath = Scale, value = scale.ToString(System.Globalization.CultureInfo.InvariantCulture)
             }).ToArray());
+        }
+
+        // -executeMethod SashaRX.PrefabDoctor.LightmapOverrideSmokeTest.RunLodBatch
+        public static void RunLodBatch()
+        {
+            Check(Application.isBatchMode, "Use a disposable batch-mode project.");
+            Check(!AssetDatabase.IsValidFolder(Folder), "Fixture folder already exists.");
+            AssetDatabase.CreateFolder("Assets", "__PrefabDoctorLightmapSmoke");
+            try
+            {
+                var cube = GameObject.CreatePrimitive(PrimitiveType.Cube);
+                GameObject source;
+                try { source = PrefabUtility.SaveAsPrefabAsset(cube, Folder + "/Source.prefab"); }
+                finally { Object.DestroyImmediate(cube); }
+
+                string a = CreateLodFixture("A", source);
+                string b = CreateLodFixture("B", source);
+                var paths = new[] { a, b };
+                var bytesA = File.ReadAllBytes(a);
+                var bytesB = File.ReadAllBytes(b);
+                int stripVisits = 0;
+                bool VisitStrip(int index, int count, string path) { stripVisits++; return false; }
+
+                var run = ProjectScanActions.FixLodLightmapScale(paths, (i, n, p) => true, VisitStrip);
+                Check(run.cascade.Status == LodStatus.Cancelled && run.cascade.SavedPrefabs == 0
+                    && run.cascade.Changes == 0 && run.strip == null && stripVisits == 0, "Early cancellation.");
+                Check(bytesA.SequenceEqual(File.ReadAllBytes(a)) && bytesB.SequenceEqual(File.ReadAllBytes(b)),
+                    "Cancellation before the first prefab wrote to disk.");
+                CheckLodFixture(a, 0.25f, true);
+                CheckLodFixture(b, 0.25f, true);
+
+                run = ProjectScanActions.FixLodLightmapScale(paths, (i, n, p) => i == 1, VisitStrip);
+                Check(run.cascade.Status == LodStatus.Cancelled && run.cascade.SavedPrefabs == 1
+                    && run.cascade.Changes == 1 && run.strip == null && stripVisits == 0, "Mid-batch cancellation.");
+                Check(bytesB.SequenceEqual(File.ReadAllBytes(b)), "Unvisited prefab changed.");
+                CheckLodFixture(a, 1f, true);
+                CheckLodFixture(b, 0.25f, true);
+
+                // The scene cleanup must still classify and retain a deliberate difference.
+                var instance = (GameObject)PrefabUtility.InstantiatePrefab(source);
+                try
+                {
+                    Pin(instance, source.GetComponent<Renderer>(), 0.375f);
+                    var report = LightmapScaleOverrides.Scan(instance);
+                    Check(report.Different == 1 && LightmapScaleOverrides.Clean(instance, report) == 0
+                        && Read(instance.GetComponent<Renderer>()) == 0.375f, "Independent scene cleanup.");
+                }
+                finally { Object.DestroyImmediate(instance); }
+
+                string missing = Folder + "/Missing.prefab";
+                int visits = 0;
+                run = ProjectScanActions.FixLodLightmapScale(new[] { b, missing, a },
+                    (i, n, p) => { visits++; return false; }, VisitStrip);
+                Check(run.cascade.Status == LodStatus.Failed && run.cascade.SavedPrefabs == 1
+                    && run.cascade.Changes == 1 && run.cascade.Error.Contains(missing)
+                    && visits == 2 && run.strip == null && stripVisits == 0, "File error did not stop the batch.");
+                CheckLodFixture(a, 1f, true);
+                CheckLodFixture(b, 1f, true);
+
+                run = ProjectScanActions.FixLodLightmapScale(new[] { a }, null, VisitStrip);
+                Check(run.cascade.Status == LodStatus.Completed && run.cascade.Changes == 0
+                    && run.cascade.SavedPrefabs == 0 && run.strip?.Status == LodStatus.Completed
+                    && run.strip.Changes == 1 && stripVisits == 1, "Zero writes must still allow stripping.");
+                CheckLodFixture(a, 1f, false);
+
+                string c = CreateLodFixture("C", source);
+                run = ProjectScanActions.FixLodLightmapScale(new[] { c }, null, VisitStrip);
+                Check(run.cascade.Status == LodStatus.Completed && run.cascade.Changes == 1
+                    && run.cascade.SavedPrefabs == 1 && run.strip?.Status == LodStatus.Completed
+                    && run.strip.Changes == 1 && run.strip.SavedPrefabs == 1 && stripVisits == 2,
+                    "Expected both phases to save one change.");
+                CheckLodFixture(c, 1f, false);
+                CheckLodFixture(b, 1f, true);
+                string d = CreateLodFixture("D", source);
+                run = ProjectScanActions.FixLodLightmapScale(new[] { b, d }, null, (i, n, p) => i == 1);
+                Check(run.cascade.Status == LodStatus.Completed && run.strip?.Status == LodStatus.Cancelled
+                    && run.strip.SavedPrefabs == 1 && run.strip.Changes == 1, "Partial strip count.");
+                CheckLodFixture(b, 1f, false);
+                CheckLodFixture(d, 1f, true);
+                Debug.Log("PREFAB_DOCTOR_LOD_BATCH_SMOKE_PASS");
+            }
+            finally { AssetDatabase.DeleteAsset(Folder); }
+        }
+
+        static string CreateLodFixture(string name, GameObject source)
+        {
+            string path = Folder + "/" + name + ".prefab";
+            var root = new GameObject(name, typeof(LODGroup));
+            try
+            {
+                var lod = GameObject.CreatePrimitive(PrimitiveType.Cube);
+                lod.name = "LOD0";
+                lod.transform.SetParent(root.transform);
+                var renderer = lod.GetComponent<Renderer>();
+                Write(renderer, 0.25f);
+                root.GetComponent<LODGroup>().SetLODs(new[] { new LOD(0.5f, new[] { renderer }) });
+
+                // Outside the LODGroup so only the legacy strip can remove this override.
+                var nested = (GameObject)PrefabUtility.InstantiatePrefab(source, root.transform);
+                nested.name = "Nested";
+                Write(nested.GetComponent<Renderer>(), 0.375f);
+                PrefabUtility.SaveAsPrefabAsset(root, path, out bool saved);
+                Check(saved, "Could not save fixture " + path);
+            }
+            finally { Object.DestroyImmediate(root); }
+            return path;
+        }
+
+        static void CheckLodFixture(string path, float lodScale, bool hasOverride)
+        {
+            var root = PrefabUtility.LoadPrefabContents(path);
+            try
+            {
+                var nested = root.transform.Find("Nested").gameObject;
+                var renderer = nested.GetComponent<Renderer>();
+                var source = PrefabUtility.GetCorrespondingObjectFromSource(renderer);
+                var mods = PrefabUtility.GetPropertyModifications(nested) ?? Array.Empty<PropertyModification>();
+                Check(mods.Count(m => m?.propertyPath == Scale && m.target == source) == (hasOverride ? 1 : 0)
+                    && Read(renderer) == (hasOverride ? 0.375f : 1f)
+                    && Read(root.transform.Find("LOD0").GetComponent<Renderer>()) == lodScale,
+                    "Unexpected saved scale or override record in " + path);
+            }
+            finally { PrefabUtility.UnloadPrefabContents(root); }
         }
 
         public static void Run()
