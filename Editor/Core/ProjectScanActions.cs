@@ -414,168 +414,154 @@ namespace SashaRX.PrefabDoctor
             "m_RayTracingMode",
         };
 
-        /// <summary>
-        /// Phase A of the LOD lightmap scale fix: walk every .prefab under
-        /// <paramref name="folderScope"/>, find every <see cref="LODGroup"/>
-        /// inside it, and:
-        /// <list type="number">
-        ///   <item>Write the canonical cascade <c>scale = 0.5 ^ lodIndex</c>
-        ///   onto each LOD's renderers' <c>m_ScaleInLightmap</c>.</item>
-        ///   <item>Copy LOD0's renderer settings
-        ///   (<see cref="s_RendererSettingsToSync"/>) to every renderer in
-        ///   LOD1+, ensuring consistency across LOD levels.</item>
-        /// </list>
-        /// Idempotent: already-correct values are left alone so reruns are
-        /// near-free and file hashes stable.
-        ///
-        /// Pairs with <see cref="StripLodLightmapScaleOverridesInScope"/>
-        /// (Phase B) — run that afterwards to drop stale intermediate
-        /// PropertyModifications that shadow the new canonical value.
-        /// Returns the total number of renderer property writes.
-        /// </summary>
-        public static int NormaliseLodLightmapScaleInScope(
-            string folderScope,
-            System.Func<int, int, string, bool> onProgress = null)
+        internal enum LodPhaseStatus { Completed, Cancelled, Failed }
+
+        internal sealed class LodPhaseResult
         {
-            string[] searchFolders = string.IsNullOrEmpty(folderScope)
-                ? new[] { "Assets" }
-                : new[] { folderScope };
-
-            string[] guids = AssetDatabase.FindAssets("t:Prefab", searchFolders);
-            if (guids.Length == 0) return 0;
-
-            int totalWrites = 0;
-            int touchedPrefabs = 0;
-            int processed = 0;
-            bool cancelled = false;
-
-            AssetDatabase.StartAssetEditing();
-            try
-            {
-                for (int i = 0; i < guids.Length; i++)
-                {
-                    string path = AssetDatabase.GUIDToAssetPath(guids[i]);
-
-                    if (onProgress != null && onProgress(i, guids.Length, path))
-                    {
-                        cancelled = true;
-                        break;
-                    }
-
-                    int writes = NormaliseLodLightmapScaleInFile(path);
-                    if (writes > 0)
-                    {
-                        totalWrites += writes;
-                        touchedPrefabs++;
-                    }
-                    processed++;
-                }
-            }
-            finally
-            {
-                AssetDatabase.StopAssetEditing();
-                AssetDatabase.SaveAssets();
-                AssetDatabase.Refresh();
-            }
-
-            Debug.Log(
-                $"[Prefab Doctor] LOD cascade ({folderScope ?? "Assets"}): "
-                + $"{(cancelled ? "cancelled after " : "processed ")}"
-                + $"{processed} / {guids.Length} prefab files, "
-                + $"wrote {totalWrites} renderer scales in {touchedPrefabs} prefabs");
-            return totalWrites;
+            public LodPhaseStatus Status = LodPhaseStatus.Completed;
+            public int Changes;
+            public int SavedPrefabs;
+            public string Error;
         }
 
-        private static int NormaliseLodLightmapScaleInFile(string prefabPath)
+        internal static (LodPhaseResult cascade, LodPhaseResult strip) FixLodLightmapScale(
+            string[] prefabPaths, System.Func<int, int, string, bool> cascadeProgress,
+            System.Func<int, int, string, bool> stripProgress)
         {
-            if (string.IsNullOrEmpty(prefabPath)) return 0;
-            if (!prefabPath.EndsWith(".prefab", System.StringComparison.OrdinalIgnoreCase))
-                return 0;
+            var cascade = RunLodPhase(prefabPaths, cascadeProgress, NormaliseLodRenderers);
+            var strip = cascade.Status == LodPhaseStatus.Completed
+                ? RunLodPhase(prefabPaths, stripProgress, StripLodLightmapScaleOverrides)
+                : null;
+            return (cascade, strip);
+        }
 
-            int writes = 0;
+        private static LodPhaseResult RunLodPhase(string[] paths,
+            System.Func<int, int, string, bool> onProgress, System.Func<GameObject, int> edit)
+        {
+            var result = new LodPhaseResult();
+            string path = null;
             try
             {
-                using var scope = new PrefabUtility.EditPrefabContentsScope(prefabPath);
-                var root = scope.prefabContentsRoot;
-                if (root == null) return 0;
-
-                // Pre-clean missing scripts so the scope's Dispose can save
-                // the file. Prefabs with missing scripts cause Unity to abort
-                // SaveAsPrefabAsset — stripping them first unblocks both the
-                // LOD normalisation AND the subsequent re-save.
-                RemoveMissingScriptsRecursive(root.transform, ref writes);
-
-                var groups = root.GetComponentsInChildren<LODGroup>(true);
-                if (groups == null || groups.Length == 0) return writes;
-
-                foreach (var group in groups)
+                using (new AssetDatabase.AssetEditingScope())
                 {
-                    if (group == null) continue;
-                    var lods = group.GetLODs();
-                    if (lods == null || lods.Length == 0) continue;
-
-                    // Collect LOD0's reference renderer settings. LOD0 is the
-                    // highest-quality mesh whose settings the artist authored
-                    // intentionally; LOD1+ should mirror them for consistency.
-                    Dictionary<string, SerializedPropertyValue> lod0Settings = null;
-                    var lod0Renderers = lods[0].renderers;
-                    if (lod0Renderers != null && lod0Renderers.Length > 0)
+                    for (int i = 0; i < paths.Length; i++)
                     {
-                        var refRenderer = lod0Renderers[0];
-                        if (refRenderer != null)
-                            lod0Settings = ReadRendererSettings(refRenderer);
-                    }
-
-                    for (int lodIndex = 0; lodIndex < lods.Length; lodIndex++)
-                    {
-                        float canonical = Mathf.Pow(0.5f, lodIndex);
-                        var renderers = lods[lodIndex].renderers;
-                        if (renderers == null) continue;
-
-                        foreach (var renderer in renderers)
+                        path = paths[i];
+                        if (onProgress != null && onProgress(i, paths.Length, path))
                         {
-                            if (renderer == null) continue;
-
-                            using var so = new SerializedObject(renderer);
-                            bool dirty = false;
-
-                            // Scale cascade: m_ScaleInLightmap = 0.5^lodIndex
-                            var scaleProp = so.FindProperty("m_ScaleInLightmap");
-                            if (scaleProp != null &&
-                                !Mathf.Approximately(scaleProp.floatValue, canonical))
-                            {
-                                scaleProp.floatValue = canonical;
-                                dirty = true;
-                            }
-
-                            // Renderer settings consistency: LOD1+ must match
-                            // LOD0's reference renderer (CastShadows,
-                            // ReceiveShadows, LightProbeUsage, etc.).
-                            if (lodIndex > 0 && lod0Settings != null)
-                            {
-                                foreach (var kvp in lod0Settings)
-                                {
-                                    var prop = so.FindProperty(kvp.Key);
-                                    if (prop == null) continue;
-                                    if (SetPropertyIfDifferent(prop, kvp.Value))
-                                        dirty = true;
-                                }
-                            }
-
-                            if (dirty)
-                            {
-                                so.ApplyModifiedPropertiesWithoutUndo();
-                                writes++;
-                            }
+                            result.Status = LodPhaseStatus.Cancelled;
+                            break;
                         }
+
+                        EditLodPrefab(path, edit, result);
                     }
+                    path = null;
                 }
             }
             catch (System.Exception ex)
             {
-                Debug.LogError(
-                    $"[Prefab Doctor] LOD normalisation failed on {prefabPath}: {ex.Message}");
-                return 0;
+                result.Status = LodPhaseStatus.Failed;
+                result.Error = string.IsNullOrEmpty(path) ? ex.Message : $"{path}: {ex.Message}";
+            }
+            return result;
+        }
+
+        private static void EditLodPrefab(string path, System.Func<GameObject, int> edit,
+            LodPhaseResult result)
+        {
+            if (string.IsNullOrEmpty(path)) throw new IOException("Could not resolve a prefab asset path.");
+            // A t:Prefab search can include imported model assets.
+            if (!path.EndsWith(".prefab", System.StringComparison.OrdinalIgnoreCase)) return;
+
+            var root = PrefabUtility.LoadPrefabContents(path);
+            if (root == null) throw new IOException($"Could not load prefab {path}.");
+            try
+            {
+                int missingScripts = 0;
+                RemoveMissingScriptsRecursive(root.transform, ref missingScripts);
+                int changes = edit(root);
+                if (changes == 0 && missingScripts == 0) return;
+
+                // During StartAssetEditing a successful save can return a null GameObject.
+                PrefabUtility.SaveAsPrefabAsset(root, path, out bool saved);
+                if (!saved) throw new IOException("Unity failed to save the prefab.");
+                result.SavedPrefabs++;
+                result.Changes += changes;
+            }
+            finally
+            {
+                PrefabUtility.UnloadPrefabContents(root);
+            }
+        }
+
+        // Phase A writes the 0.5^lodIndex scale and copies other renderer settings from LOD0.
+        private static int NormaliseLodRenderers(GameObject root)
+        {
+            int writes = 0;
+            var groups = root.GetComponentsInChildren<LODGroup>(true);
+            if (groups == null || groups.Length == 0) return writes;
+
+            foreach (var group in groups)
+            {
+                if (group == null) continue;
+                var lods = group.GetLODs();
+                if (lods == null || lods.Length == 0) continue;
+
+                // Collect LOD0's reference renderer settings. LOD0 is the
+                // highest-quality mesh whose settings the artist authored
+                // intentionally; LOD1+ should mirror them for consistency.
+                Dictionary<string, SerializedPropertyValue> lod0Settings = null;
+                var lod0Renderers = lods[0].renderers;
+                if (lod0Renderers != null && lod0Renderers.Length > 0)
+                {
+                    var refRenderer = lod0Renderers[0];
+                    if (refRenderer != null)
+                        lod0Settings = ReadRendererSettings(refRenderer);
+                }
+
+                for (int lodIndex = 0; lodIndex < lods.Length; lodIndex++)
+                {
+                    float canonical = Mathf.Pow(0.5f, lodIndex);
+                    var renderers = lods[lodIndex].renderers;
+                    if (renderers == null) continue;
+
+                    foreach (var renderer in renderers)
+                    {
+                        if (renderer == null) continue;
+
+                        using var so = new SerializedObject(renderer);
+                        bool dirty = false;
+
+                        // Scale cascade: m_ScaleInLightmap = 0.5^lodIndex
+                        var scaleProp = so.FindProperty("m_ScaleInLightmap");
+                        if (scaleProp != null &&
+                            !Mathf.Approximately(scaleProp.floatValue, canonical))
+                        {
+                            scaleProp.floatValue = canonical;
+                            dirty = true;
+                        }
+
+                        // Renderer settings consistency: LOD1+ must match
+                        // LOD0's reference renderer (CastShadows,
+                        // ReceiveShadows, LightProbeUsage, etc.).
+                        if (lodIndex > 0 && lod0Settings != null)
+                        {
+                            foreach (var kvp in lod0Settings)
+                            {
+                                var prop = so.FindProperty(kvp.Key);
+                                if (prop == null) continue;
+                                if (SetPropertyIfDifferent(prop, kvp.Value))
+                                    dirty = true;
+                            }
+                        }
+
+                        if (dirty)
+                        {
+                            so.ApplyModifiedPropertiesWithoutUndo();
+                            writes++;
+                        }
+                    }
+                }
             }
 
             return writes;
@@ -646,114 +632,30 @@ namespace SashaRX.PrefabDoctor
             }
         }
 
-        /// <summary>
-        /// Phase B of the LOD lightmap scale fix: walk every .prefab under
-        /// <paramref name="folderScope"/>, open it in isolation, and strip
-        /// every <c>m_ScaleInLightmap</c> PropertyModification from its
-        /// nested prefab instances. This flushes stale intermediate-level
-        /// overrides so variant-chain consumers resolve straight to the
-        /// leaf prefab's newly-canonicalised cascade.
-        ///
-        /// Pairs with <see cref="NormaliseLodLightmapScaleInScope"/>
-        /// (Phase A). Returns the total number of stripped modifications.
-        /// </summary>
-        public static int StripLodLightmapScaleOverridesInScope(
-            string folderScope,
-            System.Func<int, int, string, bool> onProgress = null)
+        // The legacy Phase B strips all nested scale overrides, including authored differences.
+        private static int StripLodLightmapScaleOverrides(GameObject root)
         {
-            string[] searchFolders = string.IsNullOrEmpty(folderScope)
-                ? new[] { "Assets" }
-                : new[] { folderScope };
-
-            string[] guids = AssetDatabase.FindAssets("t:Prefab", searchFolders);
-            if (guids.Length == 0) return 0;
-
-            int totalStripped = 0;
-            int touchedPrefabs = 0;
-            int processed = 0;
-            bool cancelled = false;
-
-            AssetDatabase.StartAssetEditing();
-            try
-            {
-                for (int i = 0; i < guids.Length; i++)
-                {
-                    string path = AssetDatabase.GUIDToAssetPath(guids[i]);
-
-                    if (onProgress != null && onProgress(i, guids.Length, path))
-                    {
-                        cancelled = true;
-                        break;
-                    }
-
-                    int stripped = StripLodLightmapScaleOverridesInFile(path);
-                    if (stripped > 0)
-                    {
-                        totalStripped += stripped;
-                        touchedPrefabs++;
-                    }
-                    processed++;
-                }
-            }
-            finally
-            {
-                AssetDatabase.StopAssetEditing();
-                AssetDatabase.SaveAssets();
-                AssetDatabase.Refresh();
-            }
-
-            Debug.Log(
-                $"[Prefab Doctor] LOD strip ({folderScope ?? "Assets"}): "
-                + $"{(cancelled ? "cancelled after " : "processed ")}"
-                + $"{processed} / {guids.Length} prefab files, "
-                + $"stripped {totalStripped} m_ScaleInLightmap modifications in {touchedPrefabs} prefabs");
-            return totalStripped;
-        }
-
-        private static int StripLodLightmapScaleOverridesInFile(string prefabPath)
-        {
-            if (string.IsNullOrEmpty(prefabPath)) return 0;
-            if (!prefabPath.EndsWith(".prefab", System.StringComparison.OrdinalIgnoreCase))
-                return 0;
-
             int stripped = 0;
-            try
+            var instances = new List<GameObject>();
+            if (PrefabUtility.IsAnyPrefabInstanceRoot(root))
+                instances.Add(root);
+            CollectNestedInstanceRoots(root.transform, instances);
+
+            foreach (var instance in instances)
             {
-                using var scope = new PrefabUtility.EditPrefabContentsScope(prefabPath);
-                var root = scope.prefabContentsRoot;
-                if (root == null) return 0;
+                if (instance == null) continue;
 
-                // Pre-clean missing scripts so Dispose can save.
-                int dummy = 0;
-                RemoveMissingScriptsRecursive(root.transform, ref dummy);
+                var mods = PrefabUtility.GetPropertyModifications(instance);
+                if (mods == null || mods.Length == 0) continue;
 
-                var instances = new List<GameObject>();
-                if (PrefabUtility.IsAnyPrefabInstanceRoot(root))
-                    instances.Add(root);
-                CollectNestedInstanceRoots(root.transform, instances);
+                int before = mods.Length;
+                var keep = mods.Where(m =>
+                    m == null || m.propertyPath != "m_ScaleInLightmap").ToArray();
+                int removed = before - keep.Length;
+                if (removed == 0) continue;
 
-                foreach (var instance in instances)
-                {
-                    if (instance == null) continue;
-
-                    var mods = PrefabUtility.GetPropertyModifications(instance);
-                    if (mods == null || mods.Length == 0) continue;
-
-                    int before = mods.Length;
-                    var keep = mods.Where(m =>
-                        m == null || m.propertyPath != "m_ScaleInLightmap").ToArray();
-                    int removed = before - keep.Length;
-                    if (removed == 0) continue;
-
-                    PrefabUtility.SetPropertyModifications(instance, keep);
-                    stripped += removed;
-                }
-            }
-            catch (System.Exception ex)
-            {
-                Debug.LogError(
-                    $"[Prefab Doctor] LOD strip failed on {prefabPath}: {ex.Message}");
-                return 0;
+                PrefabUtility.SetPropertyModifications(instance, keep);
+                stripped += removed;
             }
 
             return stripped;

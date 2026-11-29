@@ -1412,6 +1412,11 @@ namespace SashaRX.PrefabDoctor
         private PropertyConflict ClassifyConflict(PropertyKey key,
             List<OverrideEntry> entries, List<NestingLevel> chain)
         {
+            // A scale override must be checked against the effective value of
+            // its exact source renderer. It is not part of generic revert.
+            if (key.PropertyPath == LightmapScaleOverrides.PropertyPath)
+                return null;
+
             var conflict = new PropertyConflict
             {
                 Key = key,
